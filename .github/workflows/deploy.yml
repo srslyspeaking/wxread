@@ -1,4 +1,4 @@
-name: WeRead daily 2-3h
+name: WeRead daily
 
 on:
   schedule:
@@ -8,6 +8,11 @@ on:
       timezone: "Europe/Brussels"
   workflow_dispatch:
     inputs:
+      check_login:
+        description: "仅验证微信读书登录，不提交阅读记录"
+        required: false
+        default: false
+        type: boolean
       read_minutes:
         description: "本次目标阅读分钟数（1-180；留空则使用仓库变量 READ_MINUTES 或默认 60）"
         required: false
@@ -29,8 +34,16 @@ jobs:
     steps:
       - name: Check daytime window
         id: window
+        env:
+          SKIP_SCHEDULE_DATE: ${{ vars.SKIP_SCHEDULE_DATE }}
+          EVENT_NAME: ${{ github.event_name }}
         shell: bash
         run: |
+          if [[ "$EVENT_NAME" == schedule && "$SKIP_SCHEDULE_DATE" == "$(TZ=Europe/Brussels date +%F)" ]]; then
+            echo 'allowed=false' >> "$GITHUB_OUTPUT"
+            echo 'Skipped: a local session is planned for today.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           local_hour=$(TZ=Europe/Brussels date +%H)
           if (( 10#$local_hour >= 9 && 10#$local_hour < 19 )); then
             echo 'allowed=true' >> "$GITHUB_OUTPUT"
@@ -62,11 +75,27 @@ jobs:
           --require-hashes
           --requirement requirements.txt
 
+      - name: Verify WeRead login
+        if: steps.window.outputs.allowed == 'true' && inputs.check_login == true
+        env:
+          WXREAD_CURL_BASH: ${{ secrets.WXREAD_CURL_BASH }}
+        run: |
+          python - <<'PY'
+          from main import build_session, load_credentials, refresh_cookie
+          try:
+              with build_session(*load_credentials()) as session:
+                  refresh_cookie(session)
+          except Exception:
+              raise SystemExit("WeRead login verification failed.") from None
+          print("WeRead login verified. No reading sample submitted.")
+          PY
+
       - name: Resolve daily reading plan
-        if: steps.window.outputs.allowed == 'true'
+        if: steps.window.outputs.allowed == 'true' && inputs.check_login != true
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
+          SCHEDULED_MINUTES: ${{ vars.SCHEDULED_MINUTES }}
           MANUAL_MINUTES: ${{ inputs.read_minutes }}
           DEFAULT_MINUTES: ${{ vars.READ_MINUTES || '60' }}
         run: |
@@ -81,6 +110,11 @@ jobs:
           if os.environ["EVENT_NAME"] == "workflow_dispatch":
               minutes = os.environ.get("MANUAL_MINUTES") or os.environ["DEFAULT_MINUTES"]
               summary = f"Manual target: {minutes} minutes"
+          elif os.environ.get("SCHEDULED_MINUTES"):
+              minutes = int(os.environ["SCHEDULED_MINUTES"])
+              if not 1 <= minutes <= 180:
+                  raise ValueError("SCHEDULED_MINUTES must be in the range 1-180")
+              summary = f"Daily target: {minutes} minutes"
           else:
               weekly_total, plan = weekly_plan(local_date)
               minutes = plan[local_date.weekday()]
@@ -101,7 +135,7 @@ jobs:
           PY
 
       - name: Run WeRead automation
-        if: steps.window.outputs.allowed == 'true'
+        if: steps.window.outputs.allowed == 'true' && inputs.check_login != true
         env:
           WXREAD_CURL_BASH: ${{ secrets.WXREAD_CURL_BASH }}
           READ_MINUTES: ${{ steps.plan.outputs.minutes }}
@@ -132,4 +166,3 @@ jobs:
             echo "Reading stopped with exit code $result (22:00 cutoff enforced)." >> "$GITHUB_STEP_SUMMARY"
             exit "$result"
           fi
-
